@@ -1,0 +1,203 @@
+---
+title: "GSEA_analysis_code"
+output: html_document
+date: "2026-12-14"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+#GSEA analysis
+library(DESeq2)
+library(tidyverse)
+library(clusterProfiler)
+library(msigdbr)
+
+# ==========================================
+# 1. LOAD AND MERGE GENE COUNT MATRICES
+# ==========================================
+matrix1 <- read_tsv("file_name_1.tsv")
+matrix2 <- read_tsv("file_name_2.tsv")
+
+# Helper function to extract only the raw count columns
+extract_counts <- function(df) {
+  df %>%
+    dplyr::select(gene_id, gene_name, gene_biotype, ends_with("_count"))
+}
+
+m1_counts <- extract_counts(matrix1)
+m2_counts <- extract_counts(matrix2)
+
+# Merge all matrices together sequentially matching on gene metadata
+master_df <- m1_counts %>%
+  full_join(m2_counts, by = c("gene_id", "gene_name", "gene_biotype"))
+
+master_df <- master_df[, !duplicated(colnames(master_df))]
+
+# Clean up rows
+master_df <- master_df %>%
+  filter(!is.na(gene_name) & gene_name != "") %>%
+  mutate(gene_name = toupper(gene_name)) %>%
+  mutate(total_counts = rowSums(across(ends_with("_count")), na.rm = TRUE)) %>%
+  arrange(desc(total_counts)) %>%
+  distinct(gene_name, .keep_all = TRUE) %>%
+  dplyr::select(-total_counts)
+
+counts_matrix <- master_df %>%
+  column_to_rownames("gene_name") %>%
+  dplyr::select(ends_with("_count"))
+
+# Ensure counts are clean integers for DESeq2
+counts_matrix <- as.matrix(counts_matrix)
+counts_matrix[is.na(counts_matrix)] <- 0
+counts_matrix <- round(counts_matrix)
+
+# ==========================================
+# 2. DEFINE MAPS & CREATE METADATA (COLDATA)
+# ==========================================
+sample_columns <- colnames(counts_matrix)
+
+col_data <- data.frame(sample_id = sample_columns) %>%
+  mutate(
+    Type = case_when(
+      str_detect(sample_id, "^A_") ~ "A",
+      str_detect(sample_id, "^B_") ~ "B",
+      str_detect(sample_id, "^C_") ~ "C",
+      str_detect(sample_id, "^H_") ~ "H",
+      TRUE ~ "Unknown"
+    ),
+    Condition = case_when(
+      str_detect(sample_id, "Control")  ~ "Control",
+      str_detect(sample_id, "1PS10")    ~ "1PS10",
+      str_detect(sample_id, "1PS200")   ~ "1PS200",
+      str_detect(sample_id, "2PS10")    ~ "2PS10",
+      str_detect(sample_id, "2PS200")   ~ "2PS200",
+      str_detect(sample_id, "1PMMA10")  ~ "1PMMA10",
+      str_detect(sample_id, "1PMMA200") ~ "1PMMA200",
+      TRUE ~ "Unknown"
+    )
+  ) %>%
+  filter(Type != "Unknown" & Condition != "Unknown") %>%
+  column_to_rownames("sample_id")
+
+col_data$Type      <- factor(col_data$Type)
+col_data$Condition <- factor(col_data$Condition)
+
+counts_matrix <- counts_matrix[, rownames(col_data)]
+
+# ==========================================
+# 3. RUN DESEQ2 & GSEA
+# ==========================================
+
+# Download Hallmark gene sets
+hs_hallmark <- tryCatch(
+  msigdbr(species = "Homo sapiens", collection = "H"),
+  error = function(e) msigdbr(species = "Homo sapiens", category = "H")
+) %>%
+  dplyr::select(gs_name, gene_symbol) %>%
+  distinct()
+
+types <- c("A", "B", "C", "H")
+experimental_groups <- c("1PS10", "1PS200", "2PS10", "2PS200", "1PMMA10", "1PMMA200")
+
+gsea_list <- list()   
+de_list   <- list()   
+
+for (current_type in types) {
+  message("\n=== Processing Type: ", current_type, " ===")
+  
+  type_metadata <- col_data %>% filter(Type == current_type)
+  if (nrow(type_metadata) == 0) next
+  
+  type_metadata$Condition <- droplevels(type_metadata$Condition)
+  type_metadata$Condition <- relevel(type_metadata$Condition, ref = "Control")
+  type_counts <- counts_matrix[, rownames(type_metadata)]
+  
+  dds <- DESeqDataSetFromMatrix(countData = type_counts,
+                                colData   = type_metadata,
+                                design    = ~ Condition)
+  
+  keep <- rowSums(counts(dds)) >= 10
+  dds <- dds[keep, ]
+  dds <- DESeq(dds)
+  
+  for (group in experimental_groups) {
+    if (!(group %in% type_metadata$Condition)) next
+    
+    comparison <- paste0(group, "_vs_Control")
+    message("  GSEA: ", comparison)
+    
+    res <- results(dds, contrast = c("Condition", group, "Control"))
+    res_df <- as.data.frame(res)
+    res_df$Gene <- rownames(res_df)
+    
+    de_list[[paste(current_type, comparison, sep = "|")]] <- res_df %>%
+      mutate(Batch_Type = current_type, Comparison = comparison)
+    
+    # --------------------------------------------------
+    # RANK ALL TESTED GENES BY WALD STATISTIC
+    # --------------------------------------------------
+    ranked <- res_df %>%
+      filter(!is.na(stat)) %>%
+      arrange(desc(stat))
+    
+    gene_list <- setNames(ranked$stat, ranked$Gene)
+    
+    # Check genes overlapping Hallmark set
+    n_overlap <- sum(names(gene_list) %in% hs_hallmark$gene_symbol)
+    if (n_overlap < 100) {
+      warning("Only ", n_overlap, " ranked genes overlap Hallmark sets for ",
+              current_type, " / ", comparison, ". Skipping.")
+      next
+    }
+    
+    # --------------------------------------------------
+    # RUN GSEA
+    # --------------------------------------------------
+    gsea_res <- GSEA(geneList     = gene_list,
+                     TERM2GENE    = hs_hallmark,
+                     minGSSize    = 10,
+                     maxGSSize    = 500,
+                     pvalueCutoff = 0.05,
+                     pAdjustMethod = "BH",
+                     eps          = 0,
+                     seed         = TRUE,
+                     verbose      = FALSE)
+    
+    if (!is.null(gsea_res) && nrow(gsea_res@result) > 0) {
+      df_gsea <- as.data.frame(gsea_res) %>%
+        mutate(Batch_Type = current_type,
+               Comparison = comparison,
+               Direction  = ifelse(NES > 0, "Upregulated", "Downregulated"))
+      gsea_list[[paste(current_type, comparison, sep = "|")]] <- df_gsea
+    }
+  }
+}
+
+all_pathway_results <- bind_rows(gsea_list) %>%
+  mutate(
+    # Number and fraction of pathway genes in the leading edge subset
+    leading_edge_n    = if_else(is.na(core_enrichment) | core_enrichment == "",
+                                0L, str_count(core_enrichment, "/") + 1L),
+    leading_edge_frac = leading_edge_n / setSize,
+    
+    # Parse the text summary into numeric columns
+    tags_pct   = as.numeric(str_match(leading_edge, "tags=(\\d+)%")[, 2]),
+    list_pct   = as.numeric(str_match(leading_edge, "list=(\\d+)%")[, 2]),
+    signal_pct = as.numeric(str_match(leading_edge, "signal=(\\d+)%")[, 2])
+  )
+all_de_results      <- bind_rows(de_list)
+
+# ==========================================
+# 4. EXPORT RESULTS
+# ==========================================
+write.csv(all_pathway_results, "file_name.csv", row.names = FALSE)
+
+message("Success! ", nrow(all_pathway_results), " significant pathway results saved to ",
+        "'file_name.csv'.")
+```
+
+
+
